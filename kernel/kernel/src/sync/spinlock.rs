@@ -15,7 +15,7 @@
 use super::local_context::PreemptLease;
 use crate::{
     support::DisableInterruptGuard,
-    types::{IntrusiveAdapter, NestedAdapter, NotThreadSafe},
+    types::{IntrusiveAdapter, NestedAdapter},
 };
 use core::{
     marker::PhantomData,
@@ -68,13 +68,19 @@ pub struct SpinLockGuard<'a, T: ?Sized> {
 // SAFETY: shared access exposes only &T; mutation and release need ownership
 // or &mut Guard. Preserve the existing conservative bound.
 unsafe impl<T: ?Sized + Send + Sync> Sync for SpinLockGuard<'_, T> {}
+
+#[derive(Debug)]
+#[must_use]
+enum ReadProtection {
+    Plain { _lease: PreemptLease },
+    Irq { _guard: DisableInterruptGuard },
+}
+
 #[derive(Debug)]
 #[must_use]
 pub struct SpinLockReadGuard<'a, T: ?Sized> {
     lock_guard: ManuallyDrop<ReadGuard<'a, T>>,
-    irq_guard: Option<DisableInterruptGuard>,
-    _preempt: Option<PreemptLease>,
-    _not_send: NotThreadSafe,
+    protection: ReadProtection,
 }
 // SAFETY: sharing the guard exposes only &T.
 unsafe impl<T: ?Sized + Sync> Sync for SpinLockReadGuard<'_, T> {}
@@ -113,7 +119,8 @@ impl<T: ?Sized> Drop for SpinLockReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         #[cfg(not(smp))]
-        let _irq = self.irq_guard.is_none().then(DisableInterruptGuard::new);
+        let _irq = matches!(self.protection, ReadProtection::Plain { .. })
+            .then(DisableInterruptGuard::new);
         unsafe {
             ManuallyDrop::drop(&mut self.lock_guard);
         }
@@ -139,9 +146,11 @@ impl<T: ?Sized> SpinLock<T> {
     }
     #[inline(always)]
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        let preempt = PreemptLease::new();
-        #[cfg(not(smp))]
-        let _irq = DisableInterruptGuard::new();
+        let irq = DisableInterruptGuard::new();
+        let preempt = PreemptLease::new_with(&irq);
+        #[cfg(smp)]
+        drop(irq);
+        // SAFETY: on UP, irq protects acquisition and SpinLockGuard masks IRQs on drop.
         let g = unsafe { self.lock.try_write()? };
         Some(SpinLockGuard {
             lock_guard: ManuallyDrop::new(g),
@@ -154,22 +163,20 @@ impl<T: ?Sized> SpinLock<T> {
         let g = unsafe { self.lock.try_read()? };
         Some(SpinLockReadGuard {
             lock_guard: ManuallyDrop::new(g),
-            irq_guard: Some(irq_guard),
-            _preempt: None,
-            _not_send: NotThreadSafe,
+            protection: ReadProtection::Irq { _guard: irq_guard },
         })
     }
     #[inline(always)]
     pub fn try_read(&self) -> Option<SpinLockReadGuard<'_, T>> {
-        let preempt = PreemptLease::new();
-        #[cfg(not(smp))]
-        let _irq = DisableInterruptGuard::new();
+        let irq = DisableInterruptGuard::new();
+        let preempt = PreemptLease::new_with(&irq);
+        #[cfg(smp)]
+        drop(irq);
+        // SAFETY: on UP, irq protects acquisition and the plain guard masks IRQs on drop.
         let g = unsafe { self.lock.try_read()? };
         Some(SpinLockReadGuard {
             lock_guard: ManuallyDrop::new(g),
-            irq_guard: None,
-            _preempt: Some(preempt),
-            _not_send: NotThreadSafe,
+            protection: ReadProtection::Plain { _lease: preempt },
         })
     }
     #[inline(always)]
@@ -214,12 +221,24 @@ impl<T: ?Sized> SpinLock<T> {
         self.try_irqsave_lock()
     }
     pub fn reader_count(&self) -> usize {
-        let _irq = DisableInterruptGuard::new();
-        unsafe { self.lock.reader_count() as usize }
+        core::cfg_select! {
+            smp => self.lock.reader_count() as usize,
+            _ => {
+                let _irq = DisableInterruptGuard::new();
+                // SAFETY: the local IRQ mask serializes UP borrow-state access.
+                unsafe { self.lock.reader_count() }
+            }
+        }
     }
     pub fn writer_count(&self) -> usize {
-        let _irq = DisableInterruptGuard::new();
-        unsafe { self.lock.writer_count() as usize }
+        core::cfg_select! {
+            smp => self.lock.writer_count() as usize,
+            _ => {
+                let _irq = DisableInterruptGuard::new();
+                // SAFETY: the local IRQ mask serializes UP borrow-state access.
+                unsafe { self.lock.writer_count() }
+            }
+        }
     }
 }
 
@@ -361,6 +380,32 @@ impl<T: Sized, A: const IntrusiveAdapter<T>> ISpinLock<T, A> {
 mod context_tests {
     use super::*;
     use blueos_test_macro::test;
+
+    #[test]
+    fn mixed_read_guards_keep_their_own_irq_policy() {
+        let lock = SpinLock::new(0u32);
+        let initially_enabled = crate::arch::local_irq_enabled();
+        for drop_irq_first in [false, true] {
+            let plain = lock.read();
+            let irq = lock.irqsave_read();
+            assert_eq!(lock.reader_count(), 2);
+            if drop_irq_first {
+                drop(irq);
+                assert_eq!(crate::arch::local_irq_enabled(), initially_enabled);
+                assert_eq!(lock.reader_count(), 1);
+                drop(plain);
+            } else {
+                drop(plain);
+                assert!(!crate::arch::local_irq_enabled());
+                assert_eq!(lock.reader_count(), 1);
+                drop(irq);
+            }
+            assert_eq!(crate::arch::local_irq_enabled(), initially_enabled);
+            assert_eq!(lock.reader_count(), 0);
+            let _writer = lock.try_lock().unwrap();
+            assert_eq!(lock.writer_count(), 1);
+        }
+    }
 
     #[test]
     fn borrowed_irq_guard_excludes_and_preserves_outer_mask() {

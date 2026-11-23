@@ -14,9 +14,9 @@
 
 //! CPU-local execution leases. All bookkeeping is protected by the kernel IRQ
 //! mask. No allocation, thread reference counting, or atomic RMW is required.
-use crate::{arch, types::NotThreadSafe};
+use crate::{arch, support::DisableInterruptGuard, types::NotThreadSafe};
 use core::{
-    cell::{Cell, UnsafeCell},
+    cell::Cell,
     sync::atomic::{compiler_fence, Ordering},
 };
 
@@ -42,11 +42,11 @@ impl CpuState {
     }
 }
 
-struct States(UnsafeCell<[CpuState; CPUS]>);
+struct States([CpuState; CPUS]);
 // SAFETY: each CPU accesses only its slot, with all kernel-capable asynchronous
 // interrupts masked. Scheduling cannot move a live lease to another CPU.
 unsafe impl Sync for States {}
-static STATES: States = States(UnsafeCell::new([const { CpuState::new() }; CPUS]));
+static STATES: States = States([const { CpuState::new() }; CPUS]);
 
 #[cold]
 fn invalid_context() -> ! {
@@ -90,9 +90,11 @@ fn admit() {
     }
 }
 
+/// # Safety
+/// Stay on the current CPU with kernel IRQs masked while accessing this slot.
 #[inline(always)]
 unsafe fn state() -> &'static CpuState {
-    unsafe { &(*STATES.0.get())[arch::current_cpu_id()] }
+    &STATES.0[arch::current_cpu_id()]
 }
 
 #[inline(always)]
@@ -138,8 +140,8 @@ pub(crate) struct PreemptLease {
 }
 impl PreemptLease {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
-        let _irq = crate::support::DisableInterruptGuard::new();
+    pub(crate) fn new_with(_irq: &DisableInterruptGuard) -> Self {
+        // SAFETY: the borrowed guard protects this update on the current CPU.
         let s = unsafe { state() };
         s.plain.set(
             s.plain
@@ -156,7 +158,7 @@ impl PreemptLease {
 impl Drop for PreemptLease {
     #[inline(always)]
     fn drop(&mut self) {
-        let _irq = crate::support::DisableInterruptGuard::new();
+        let _irq = DisableInterruptGuard::new();
         let s = unsafe { state() };
         s.plain.set(
             s.plain
